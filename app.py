@@ -49,14 +49,17 @@ MODES = {
 }
 
 
-@st.cache_data(show_spinner=False, max_entries=30)
-def run_analysis(data: bytes, name: str, _digest: str) -> dict:
-    return analysis.analyze(data, name).to_dict()
+@st.cache_data(show_spinner=False, max_entries=30, ttl=3600)
+def run_analysis(_data: bytes, name: str, digest: str) -> dict:
+    # the audio bytes are not hashed or stored by the cache; only the digest is the key
+    return analysis.analyze(_data, name).to_dict()
 
 
 def analyse_upload(up, name: str | None = None) -> dict:
     data = up.getvalue()
-    return run_analysis(data, name or up.name, hashlib.sha1(data).hexdigest())
+    res = run_analysis(data, name or up.name, hashlib.sha1(data).hexdigest())
+    del data
+    return res
 
 
 def compact(a: dict | None) -> dict | None:
@@ -193,7 +196,7 @@ def render_score(sc: dict):
                 delta_color="off")
     c[1].dataframe([{"Category": k, "Score": v, "Why": sc["notes"][k]}
                     for k, v in sc["categories"].items()],
-                   use_container_width=True, hide_index=True)
+                   width="stretch", hide_index=True)
 
 
 def headline(a: dict, kind: str):
@@ -218,7 +221,7 @@ def measurements_table(tracks: list[tuple[str, dict]]):
         for label, a in tracks:
             row[label] = a[k]
         rows.append(row)
-    st.dataframe(rows, use_container_width=True, hide_index=True)
+    st.dataframe(rows, width="stretch", hide_index=True)
     st.markdown("**Band levels (dB vs 40 Hz-16 kHz mean)**")
     brows = []
     for b in [x[2] for x in analysis.BANDS]:
@@ -226,7 +229,7 @@ def measurements_table(tracks: list[tuple[str, dict]]):
         for label, a in tracks:
             row[label] = a["band_levels"].get(b)
         brows.append(row)
-    st.dataframe(brows, use_container_width=True, hide_index=True)
+    st.dataframe(brows, width="stretch", hide_index=True)
 
 
 def report_header() -> list:
@@ -436,7 +439,7 @@ else:
                                 if kind == "master" and advisor.looks_unlimited(v) else [])
                                + sc["cons"]) or "-",
         })
-    st.dataframe(rows, use_container_width=True, hide_index=True,
+    st.dataframe(rows, width="stretch", hide_index=True,
                  column_config={
                      "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100,
                                                               format="%d"),
@@ -465,7 +468,7 @@ else:
                 r["PLR vs ref"] = m["d_plr"]
             r["Width vs ref (dB)"] = m["d_width"]
             mrows.append(r)
-        st.dataframe(mrows, use_container_width=True, hide_index=True,
+        st.dataframe(mrows, width="stretch", hide_index=True,
                      column_config={"Match": st.column_config.ProgressColumn(
                          "Match", min_value=0, max_value=100, format="%d"),
                          "Biggest tonal differences": st.column_config.TextColumn(width="large")})
@@ -484,7 +487,7 @@ else:
         r.update({c: sc["categories"][c] for c in cats})
         r["Total"] = sc["total"]
         crow.append(r)
-    st.dataframe(crow, use_container_width=True, hide_index=True)
+    st.dataframe(crow, width="stretch", hide_index=True)
     winners = []
     for c in cats:
         top = max(s["categories"][c] for s, _ in scored)

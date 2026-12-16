@@ -28,23 +28,23 @@ def load_audio(src) -> tuple[np.ndarray, int]:
         src = io.BytesIO(src)
     try:
         import soundfile as sf  # type: ignore
-        data, sr = sf.read(src, dtype="float64", always_2d=True)
+        data, sr = sf.read(src, dtype="float32", always_2d=True)
     except ImportError:
         from scipy.io import wavfile
         if hasattr(src, "seek"):
             src.seek(0)
         sr, data = wavfile.read(src)
         if data.dtype.kind == "i":
-            data = data.astype(np.float64) / float(np.iinfo(data.dtype).max + 1)
+            data = data.astype(np.float32) / np.float32(np.iinfo(data.dtype).max + 1)
         elif data.dtype.kind == "u":
-            data = (data.astype(np.float64) - 128.0) / 128.0
+            data = (data.astype(np.float32) - 128.0) / np.float32(128.0)
         else:
-            data = data.astype(np.float64)
+            data = data.astype(np.float32, copy=False)
         if data.ndim == 1:
             data = data[:, None]
     if data.shape[1] > 2:          # down-mix surround to stereo (L/R only)
         data = data[:, :2]
-    data = data[: int(MAX_SECONDS * sr)]
+    data = np.ascontiguousarray(data[: int(MAX_SECONDS * sr)], dtype=np.float32)
     return data, int(sr)
 
 
@@ -117,12 +117,12 @@ def true_peak_dbtp(x: np.ndarray, oversample: int = 4) -> float:
     Only the centre of each padded chunk is measured, so chunk edges do not
     create false overs."""
     peak = 0.0
-    chunk, pad = 1 << 18, 256
+    chunk, pad = 1 << 16, 256
     n = x.shape[0]
     for start in range(0, n, chunk):
         stop = min(n, start + chunk)
         s0, s1 = max(0, start - pad), min(n, stop + pad)
-        up = signal.resample_poly(x[s0:s1], oversample, 1, axis=0)
+        up = signal.resample_poly(x[s0:s1].astype(np.float64), oversample, 1, axis=0)
         a, b = (start - s0) * oversample, (stop - s0) * oversample
         peak = max(peak, float(np.max(np.abs(up[a:b]))))
     return 20 * np.log10(max(peak, 1e-12))
@@ -155,8 +155,20 @@ BANDS = [
 
 def third_octave_levels(mono: np.ndarray, sr: int) -> dict:
     nper = 16384 if sr > 50000 else 8192
-    f, pxx = signal.welch(mono, sr, nperseg=min(nper, len(mono)), scaling="spectrum",
-                          average="mean")
+    nper = min(nper, len(mono))
+    # Welch average computed over ~1M-sample blocks to keep memory low
+    block = max(nper * 64, 1 << 20)
+    acc, segs, f = None, 0, None
+    for i in range(0, len(mono), block - nper // 2):
+        seg = mono[i:i + block]
+        if len(seg) < nper:
+            break
+        f, p = signal.welch(seg.astype(np.float64), sr, nperseg=nper, scaling="spectrum",
+                            average="mean")
+        k = 1 + (len(seg) - nper) // (nper // 2)
+        acc = p * k if acc is None else acc + p * k
+        segs += k
+    pxx = acc / segs
     levels = []
     for fc in THIRD_OCT:
         lo, hi = fc / 2 ** (1 / 6), fc * 2 ** (1 / 6)
@@ -216,65 +228,158 @@ class Analysis:
         return d
 
 
+# ---------------------------------------------------------------- lean helpers
+CHUNK = 1 << 20  # samples per chunk for running sums
+
+
+def _k_sos(sr: int):
+    (b1, a1), (b2, a2) = _k_weighting(sr)
+    return np.vstack([np.concatenate([b1, a1]), np.concatenate([b2, a2])])
+
+
+def _hop_energy(ch: np.ndarray, sos, hop: int) -> np.ndarray:
+    """K-weight one channel in float64 chunks (filter state carried over) and
+    return the sum of squares per 100 ms hop. Memory stays small."""
+    zi = np.zeros((sos.shape[0], 2))
+    m = len(ch) // hop
+    out = np.empty(m)
+    step = hop * max(1, CHUNK // hop)
+    pos = 0
+    for i in range(0, m * hop, step):
+        seg = ch[i:min(i + step, m * hop)].astype(np.float64)
+        k, zi = signal.sosfilt(sos, seg, zi=zi)
+        h = len(k) // hop
+        out[pos:pos + h] = np.einsum("ij,ij->i", k.reshape(h, hop), k.reshape(h, hop))
+        pos += h
+    return out
+
+
+def _filtered_energy(ch: np.ndarray, sos) -> float:
+    """Total energy of a filtered channel, processed in chunks."""
+    zi = np.zeros((sos.shape[0], 2))
+    tot = 0.0
+    for i in range(0, len(ch), CHUNK):
+        k, zi = signal.sosfilt(sos, ch[i:i + CHUNK].astype(np.float64), zi=zi)
+        tot += float(k @ k)
+    return tot
+
+
+def _blocks(e_sum: np.ndarray, hops_per_block: int, hop: int, gain_db: float = 0.0) -> np.ndarray:
+    """Overlapping block loudness from per-hop energies (summed over channels)."""
+    if len(e_sum) < hops_per_block:
+        hops_per_block = max(1, len(e_sum))
+    c = np.concatenate([[0.0], np.cumsum(e_sum)])
+    z = (c[hops_per_block:] - c[:-hops_per_block]) / (hops_per_block * hop)
+    with np.errstate(divide="ignore"):
+        return -0.691 + 10 * np.log10(np.maximum(z, 1e-20)) + gain_db
+
+
+def _gated(lk: np.ndarray) -> float:
+    lk = lk[lk > -70.0]
+    if lk.size == 0:
+        return -70.0
+    rel = 10 * np.log10(np.mean(10 ** (lk / 10))) - 10.0
+    lk = lk[lk > rel]
+    return float(10 * np.log10(np.mean(10 ** (lk / 10))))
+
+
+def _chunked_sums(L: np.ndarray, R: np.ndarray):
+    sll = srr = slr = 0.0
+    for i in range(0, len(L), CHUNK):
+        a = L[i:i + CHUNK].astype(np.float64)
+        b = R[i:i + CHUNK].astype(np.float64)
+        sll += float(a @ a)
+        srr += float(b @ b)
+        slr += float(a @ b)
+    return sll, srr, slr
+
+
 def analyze(src, name: str = "track") -> Analysis:
     x, sr = load_audio(src)
     if x.shape[0] < sr:  # < 1 second
         raise ValueError(f"{name}: file is too short to analyse (need at least 1 s).")
     ch = x.shape[1]
-    st_x = x if ch == 2 else np.repeat(x, 2, axis=1)  # treat mono as dual-mono for stereo stats
+    n = x.shape[0]
+    hop = int(round(0.1 * sr))
+    sos = _k_sos(sr)
 
-    kx = _k_filter(x, sr)
-    integ = integrated_loudness(kx, sr)
-    st = _block_loudness(kx, sr, 3.0, 0.1)
-    mom = _block_loudness(kx, sr, 0.4, 0.1)
+    # --- loudness (BS.1770): per-hop K-weighted energies, channel by channel
+    e = sum(_hop_energy(x[:, c], sos, hop) for c in range(ch))
+    mom = _blocks(e, 4, hop)
+    st = _blocks(e, 30, hop)
+    integ = _gated(mom)
     lra = loudness_range(st)
 
+    # --- peaks
     tp = true_peak_dbtp(x)
-    sp = _db(float(np.max(np.abs(x))))
-    rms = _db(float(np.sqrt(np.mean(x ** 2))))
+    sp = _db(max(float(np.max(np.abs(x[i:i + CHUNK]))) for i in range(0, n, CHUNK)))
+    ms_total = sum(float(np.dot(x[i:i + CHUNK, c].astype(np.float64), x[i:i + CHUNK, c].astype(np.float64)))
+                   for c in range(ch) for i in range(0, n, CHUNK))
+    rms = _db(float(np.sqrt(ms_total / (n * ch))))
 
-    # clipping: runs of >=3 consecutive samples within 0.01 dB of the max at >= -0.1 dBFS
     clip_runs = 0
-    thr = 10 ** (-0.1 / 20)
+    thr = np.float32(10 ** (-0.1 / 20))
     for c in range(ch):
-        hot = np.abs(x[:, c]) >= thr
-        if hot.any():
-            d = np.diff(np.concatenate([[0], hot.astype(int), [0]]))
+        run = 0
+        for i in range(0, n, CHUNK):
+            hot = np.abs(x[i:i + CHUNK, c]) >= thr
+            if not hot.any():
+                if run >= 3:
+                    clip_runs += 1
+                run = 0
+                continue
+            d = np.diff(np.concatenate([[0], hot.astype(np.int8), [0]]))
             starts, ends = np.where(d == 1)[0], np.where(d == -1)[0]
-            clip_runs += int(np.sum((ends - starts) >= 3))
+            lens = ends - starts
+            if run and starts[0] == 0:      # continue a run from the previous chunk
+                lens[0] += run
+            elif run >= 3:
+                clip_runs += 1
+            run = int(lens[-1]) if ends[-1] == len(hot) else 0
+            closed = lens[:-1] if run else lens
+            clip_runs += int(np.sum(closed >= 3))
+        if run >= 3:
+            clip_runs += 1
+    dc = _db(float(np.max(np.abs(x.mean(axis=0, dtype=np.float64)))))
 
-    dc = _db(float(np.max(np.abs(np.mean(x, axis=0)))))
-
-    L, R = st_x[:, 0], st_x[:, 1]
-    mid, side = (L + R) / 2, (L - R) / 2
-    denom = np.sqrt(np.sum(L ** 2) * np.sum(R ** 2))
-    corr = float(np.sum(L * R) / denom) if denom > 0 else 1.0
-    e_mid, e_side = np.mean(mid ** 2), np.mean(side ** 2)
+    # --- stereo
+    L = x[:, 0]
+    R = x[:, 1] if ch == 2 else x[:, 0]
+    sll, srr, slr = _chunked_sums(L, R)
+    corr = float(slr / np.sqrt(sll * srr)) if sll > 0 and srr > 0 else 1.0
+    e_mid = (sll + srr + 2 * slr) / 4 / n
+    e_side = (sll + srr - 2 * slr) / 4 / n
     s2m = 10 * np.log10(max(e_side, 1e-20) / max(e_mid, 1e-20))
-    sos = signal.butter(4, 120, "low", fs=sr, output="sos")
-    lm, ls = signal.sosfilt(sos, mid), signal.sosfilt(sos, side)
-    low_s2m = 10 * np.log10(max(np.mean(ls ** 2), 1e-20) / max(np.mean(lm ** 2), 1e-20))
+    mid = ((L + R) * np.float32(0.5)).astype(np.float32, copy=False)
+    side = ((L - R) * np.float32(0.5)).astype(np.float32, copy=False)
+    lp = signal.butter(4, 120, "low", fs=sr, output="sos")
+    em = _filtered_energy(mid, lp)
+    es = _filtered_energy(side, lp)
+    del side
+    low_s2m = 10 * np.log10(max(es / n, 1e-20) / max(em / n, 1e-20))
 
-    # mono fold-down loudness drop
-    mono = np.column_stack([mid, mid])
-    mono_l = integrated_loudness(_k_filter(mono, sr), sr)
-    integ_st = integrated_loudness(_k_filter(st_x, sr), sr) if ch == 1 else integ
+    # mono fold-down: [mid, mid] = 2 x mid energy (+3.01 dB)
+    e_mono = _hop_energy(mid, sos, hop)
+    mono_l = _gated(_blocks(e_mono, 4, hop, gain_db=10 * np.log10(2.0)))
+    if ch == 1:  # mono file treated as dual-mono for the comparison
+        integ_st = _gated(_blocks(e, 4, hop, gain_db=10 * np.log10(2.0)))
+    else:
+        integ_st = integ
     mono_drop = float(integ_st - mono_l)
 
     third = third_octave_levels(mid, sr)
+    del mid, x
     bands = band_levels(third)
-
-    # short-term curve, decimated to 1 value per second, for charting
     curve = st[::10].round(2).tolist()
 
     return Analysis(
-        name=name, sample_rate=sr, channels=ch, duration_s=round(x.shape[0] / sr, 2),
+        name=name, sample_rate=sr, channels=ch, duration_s=round(n / sr, 2),
         integrated_lufs=round(integ, 2),
         max_short_term_lufs=round(float(np.max(st)), 2),
         max_momentary_lufs=round(float(np.max(mom)), 2),
         loudness_range_lu=round(lra, 2),
-        true_peak_dbtp=round(tp, 2), sample_peak_dbfs=round(sp, 2), rms_dbfs=round(rms, 2),
-        crest_factor_db=round(sp - rms, 2), plr_db=round(tp - integ, 2),
+        true_peak_dbtp=round(float(tp), 2), sample_peak_dbfs=round(sp, 2), rms_dbfs=round(rms, 2),
+        crest_factor_db=round(sp - rms, 2), plr_db=round(float(tp - integ), 2),
         clipped_runs=clip_runs, dc_offset_db=round(dc, 1),
         stereo_correlation=round(corr, 3), side_to_mid_db=round(float(s2m), 2),
         low_side_to_mid_db=round(float(low_s2m), 2), mono_loudness_drop_lu=round(mono_drop, 2),

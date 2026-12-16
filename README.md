@@ -5,6 +5,26 @@ For each issue it suggests starting settings for **FabFilter** (Pro-Q 4, Pro-C 2
 Pro-MB, Saturn 2) and **iZotope Ozone 11** (EQ, Dynamic EQ, Dynamics, Maximizer, Imager).
 It has profiles for **modern indie rock**, **pop rock** and **funk**.
 
+## Five ways to use it
+
+| Mode | What you upload | What you get |
+|---|---|---|
+| **Analyse a mix** | One mix | Mix feedback and a score out of 100 |
+| **Analyse a master** | One master | Mastering feedback, streaming check and a score |
+| **Mix + master together** | A mix and its master | Master feedback plus what your mastering changed |
+| **Compare mixes** | 2 to 6 mixes of one song | Ranked table with scores, measurements, pros and cons |
+| **Compare masters** | 2 to 6 masters of one song | Same, judged on mastering criteria |
+
+You can add a reference track in every mode.
+
+### How the score works
+- **Mixes** are scored on headroom (20%), dynamics (20%), tonal balance (35%), stereo (20%) and
+  technical issues (5%). A mix is not rewarded for being loud.
+- **Masters** are scored on loudness within the genre range (20%), safe peaks (20%), punch/PLR (20%),
+  tonal balance (25%) and stereo (15%). Louder than the genre range loses points.
+- Tonal balance is judged against your reference track when you upload one, otherwise against the
+  genre target. The score is a guide: always confirm by ear at matched loudness.
+
 ## What it measures
 
 | Area | Measurements |
@@ -84,6 +104,7 @@ Each analysis sends about 2,000 tokens of numbers. The audio itself is never sen
 | `app.py` | The web app (upload, charts, feedback, report download) |
 | `analysis.py` | Measurement engine (loudness, true peak, spectrum, stereo) |
 | `advisor.py` | Rules for FabFilter and iZotope settings, plus the AI write-up |
+| `scoring.py` | Scores (0-100), pros and cons used for comparisons |
 | `targets.py` | Genre profiles. Edit these to tune loudness and tonal targets |
 | `charts.py` | Charts for tonal balance, spectrum and loudness over time |
 | `Dockerfile`, `requirements.txt`, `.streamlit/config.toml` | Hosting setup |

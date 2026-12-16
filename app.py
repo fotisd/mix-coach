@@ -1,5 +1,5 @@
-"""Mix Coach - upload your mix and master, get measured feedback and
-FabFilter / iZotope settings. Run with:  streamlit run app.py"""
+"""Mix Coach - measured feedback on mixes and masters with FabFilter / iZotope
+settings, plus side-by-side comparison of versions. Run: streamlit run app.py"""
 from __future__ import annotations
 
 import datetime as dt
@@ -11,6 +11,7 @@ import streamlit as st
 import advisor
 import analysis
 import charts
+import scoring
 from targets import PROFILES, STREAMING
 
 st.set_page_config(page_title="Mix Coach", page_icon="🎛️", layout="wide")
@@ -34,11 +35,26 @@ if os.getenv("APP_PASSWORD"):
         st.stop()
 
 AUDIO_TYPES = ["wav", "aif", "aiff", "flac", "mp3", "ogg"]
+MAX_VERSIONS = 6
+ICONS = {"high": "🔴", "medium": "🟠", "low": "🟡", "ok": "🟢"}
+
+MODES = {
+    "Analyse a mix": "mix",
+    "Analyse a master": "master",
+    "Mix + master together": "both",
+    "Compare mixes": "cmp_mix",
+    "Compare masters": "cmp_master",
+}
 
 
-@st.cache_data(show_spinner=False, max_entries=20)
+@st.cache_data(show_spinner=False, max_entries=30)
 def run_analysis(data: bytes, name: str, _digest: str) -> dict:
     return analysis.analyze(data, name).to_dict()
+
+
+def analyse_upload(up, name: str | None = None) -> dict:
+    data = up.getvalue()
+    return run_analysis(data, name or up.name, hashlib.sha1(data).hexdigest())
 
 
 def compact(a: dict | None) -> dict | None:
@@ -65,126 +81,335 @@ with st.sidebar:
     if not ok:
         st.caption(f"AI write-up off: {info} Measured feedback still works.")
 
-# ---------------------------------------------------------------- main
+# ---------------------------------------------------------------- header + mode
 st.title("🎛️ Mix Coach")
-st.write("Upload your **mix** and/or **master** (WAV, AIFF, FLAC or MP3). Add a **reference** "
-         "track you'd like to sound like for the most accurate tonal advice. Files are analysed "
-         "in memory and not stored.")
+mode_label = st.radio("What do you want to do?", list(MODES), horizontal=True)
+mode = MODES[mode_label]
+if st.session_state.get("mode") != mode:          # switching mode clears old results
+    st.session_state["mode"] = mode
+    for k in ("results", "ai_text", "ai_cmp"):
+        st.session_state.pop(k, None)
 
-c1, c2, c3 = st.columns(3)
-up_mix = c1.file_uploader("Your mix (pre-master)", type=AUDIO_TYPES)
-up_master = c2.file_uploader("Your master", type=AUDIO_TYPES)
-up_ref = c3.file_uploader("Reference track (optional)", type=AUDIO_TYPES)
+intro = {
+    "mix": "Upload your **mix** (pre-master, no limiter on the bus) to get mix feedback.",
+    "master": "Upload your **master** to get mastering feedback.",
+    "both": "Upload your **mix and master** of the same song: you get feedback on the master "
+            "plus what your mastering changed.",
+    "cmp_mix": f"Upload **2 to {MAX_VERSIONS} mixes** of the same song to see which is best.",
+    "cmp_master": f"Upload **2 to {MAX_VERSIONS} masters** of the same song to see which is best.",
+}[mode]
+st.write(intro + " Add a **reference** track for the most accurate tonal advice. "
+         "Files are analysed in memory and not stored.")
 
-if not (up_mix or up_master):
-    st.info("Upload at least a mix or a master to begin.")
+# ---------------------------------------------------------------- uploads
+ups = {}
+if mode in ("mix", "master", "both"):
+    cols = st.columns(3 if mode == "both" else 2)
+    i = 0
+    if mode in ("mix", "both"):
+        ups["mix"] = cols[i].file_uploader("Your mix (pre-master)", type=AUDIO_TYPES, key="u_mix")
+        i += 1
+    if mode in ("master", "both"):
+        ups["master"] = cols[i].file_uploader("Your master", type=AUDIO_TYPES, key="u_master")
+        i += 1
+    ups["reference"] = cols[i].file_uploader("Reference track (optional)", type=AUDIO_TYPES,
+                                             key="u_ref_single")
+    ready = all(ups[k] is not None for k in ups if k != "reference")
+else:
+    kind = "mix" if mode == "cmp_mix" else "master"
+    c1, c2 = st.columns([2, 1])
+    versions_up = c1.file_uploader(f"Your {kind}es" if kind == "mix" else "Your masters",
+                                   type=AUDIO_TYPES, accept_multiple_files=True,
+                                   key=f"u_versions_{kind}")
+    ups["reference"] = c2.file_uploader("Reference track (optional)", type=AUDIO_TYPES,
+                                        key="u_ref_cmp")
+    versions_up = versions_up or []
+    if len(versions_up) > MAX_VERSIONS:
+        st.warning(f"Only the first {MAX_VERSIONS} files will be compared.")
+        versions_up = versions_up[:MAX_VERSIONS]
+    ready = len(versions_up) >= 2
+
+if not ready:
+    st.info({"mix": "Upload your mix to begin.", "master": "Upload your master to begin.",
+             "both": "Upload both a mix and a master to begin."}.get(
+        mode, "Upload at least two versions to compare."))
     st.stop()
 
 if st.button("Analyse", type="primary"):
     st.session_state.pop("ai_text", None)
-    results = {}
+    st.session_state.pop("ai_cmp", None)
+    res = {}
     try:
         with st.spinner("Measuring loudness, peaks, tonal balance and stereo image..."):
-            for key, up in (("mix", up_mix), ("master", up_master), ("reference", up_ref)):
-                if up is not None:
-                    data = up.getvalue()
-                    results[key] = run_analysis(data, up.name, hashlib.sha1(data).hexdigest())
+            if ups.get("reference") is not None:
+                res["reference"] = analyse_upload(ups["reference"])
+            if mode in ("mix", "master", "both"):
+                for k in ("mix", "master"):
+                    if ups.get(k) is not None:
+                        res[k] = analyse_upload(ups[k])
+            else:
+                seen, vers = {}, []
+                for up in versions_up:
+                    name = up.name
+                    seen[name] = seen.get(name, 0) + 1
+                    if seen[name] > 1:
+                        name = f"{name} ({seen[name]})"
+                    vers.append(analyse_upload(up, name))
+                res["versions"] = vers
     except Exception as e:  # unreadable / unsupported file
         st.error(f"Could not read one of the files: {e}")
         st.stop()
-    st.session_state["results"] = results
+    st.session_state["results"] = res
 
 results = st.session_state.get("results")
 if not results:
     st.stop()
 
-mix, master, ref = results.get("mix"), results.get("master"), results.get("reference")
-findings = advisor.rule_based_findings(compact(mix), compact(master), compact(ref), profile)
+ref = results.get("reference")
 
-# --- headline metrics
-main = master or mix
-st.subheader(f"Headline numbers - {'master' if master else 'mix'}: {main['name']}")
-m = st.columns(6)
-lo, hi = prof["master_lufs"]
-m[0].metric("Integrated", f"{main['integrated_lufs']:.1f} LUFS",
-            help=f"Genre master target {lo:.0f} to {hi:.0f} LUFS")
-m[1].metric("True peak", f"{main['true_peak_dbtp']:+.1f} dBTP", help="Keep <= -1.0 dBTP")
-m[2].metric("PLR", f"{main['plr_db']:.1f} dB", help="Peak-to-loudness ratio: higher = punchier")
-m[3].metric("Loudness range", f"{main['loudness_range_lu']:.1f} LU")
-m[4].metric("Stereo correlation", f"{main['stereo_correlation']:.2f}")
-m[5].metric("Width (side/mid)", f"{main['side_to_mid_db']:.1f} dB")
 
-tab_fb, tab_charts, tab_numbers = st.tabs(["Feedback & settings", "Charts", "All measurements"])
-
-with tab_fb:
-    if use_ai:
-        if "ai_text" not in st.session_state:
-            with st.spinner("Your AI engineer is writing the plan..."):
-                try:
-                    st.session_state["ai_text"] = advisor.ai_advice(
-                        compact(mix), compact(master), compact(ref), findings, profile,
-                        plugins, chain, notes)
-                except Exception as e:
-                    st.session_state["ai_text"] = f"_AI write-up unavailable: {e}_"
-        st.markdown("## AI engineer's plan")
-        st.markdown(st.session_state["ai_text"])
-        st.divider()
-    st.markdown("## Measured findings")
-    icons = {"high": "🔴", "medium": "🟠", "low": "🟡", "ok": "🟢"}
+# ---------------------------------------------------------------- shared renderers
+def render_findings(findings: list):
     for f in findings:
-        with st.expander(f"{icons[f['severity']]} {f['title']}  ·  {f['stage']}",
+        with st.expander(f"{ICONS[f['severity']]} {f['title']}  ·  {f['stage']}",
                          expanded=f["severity"] in ("high", "medium")):
             st.write(f["detail"])
             if "FabFilter" in plugins and f["fabfilter"]:
                 st.markdown("**FabFilter**\n" + "\n".join(f"- {s}" for s in f["fabfilter"]))
             if "iZotope" in plugins and f["izotope"]:
                 st.markdown("**iZotope Ozone**\n" + "\n".join(f"- {s}" for s in f["izotope"]))
-    if master:
-        st.markdown("### What streaming services will do")
-        rows = [{"Service": s, "Reference level": f"{v:.0f} LUFS",
-                 "Turns your master down by": f"{max(0.0, master['integrated_lufs'] - v):.1f} dB"}
-                for s, v in STREAMING.items()]
-        st.table(rows)
-    st.caption("Settings are measured starting points. Fine-tune by ear and always compare "
-               "level-matched (bypass with equal loudness).")
 
-    report = [f"# Mix Coach report - {dt.date.today():%d %b %Y}", f"Genre profile: {profile}", ""]
-    for key, a in (("Mix", mix), ("Master", master), ("Reference", ref)):
-        if a:
-            report.append(f"**{key} - {a['name']}**: {a['integrated_lufs']:.1f} LUFS, "
-                          f"{a['true_peak_dbtp']:+.1f} dBTP, PLR {a['plr_db']:.1f} dB, "
-                          f"LRA {a['loudness_range_lu']:.1f} LU, width {a['side_to_mid_db']:.1f} dB")
-    report.append("")
-    if st.session_state.get("ai_text"):
-        report += ["## AI engineer's plan", st.session_state["ai_text"], ""]
-    report += ["## Measured findings", advisor.findings_markdown(findings, plugins)]
-    st.download_button("Download report (Markdown)", "\n".join(report),
-                       file_name="mix_coach_report.md", mime="text/markdown")
 
-with tab_charts:
-    tracks = {k: v for k, v in (("mix", mix), ("master", master), ("reference", ref)) if v}
-    target = ref["band_levels"] if ref else prof["bands"]
-    st.pyplot(charts.tonal_balance({k: v for k, v in tracks.items() if k != "reference"} or tracks,
-                                   target, f"Reference: {ref['name']}" if ref else f"{profile} target"))
-    st.pyplot(charts.spectrum(tracks))
-    st.pyplot(charts.loudness_over_time(tracks, prof["master_lufs"]))
+def render_score(sc: dict):
+    c = st.columns([1, 3])
+    c[0].metric("Overall score", f"{sc['total']}/100", scoring.grade(sc["total"]),
+                delta_color="off")
+    c[1].dataframe([{"Category": k, "Score": v, "Why": sc["notes"][k]}
+                    for k, v in sc["categories"].items()],
+                   use_container_width=True, hide_index=True)
 
-with tab_numbers:
-    keys = [k for k in compact(main) if k not in ("band_levels", "name")]
-    table = []
+
+def headline(a: dict, kind: str):
+    m = st.columns(6)
+    lo, hi = prof["master_lufs"]
+    m[0].metric("Integrated", f"{a['integrated_lufs']:.1f} LUFS",
+                help=f"Genre master target {lo:.0f} to {hi:.0f} LUFS" if kind == "master"
+                else "Mix loudness is not judged - headroom and dynamics matter more")
+    m[1].metric("True peak", f"{a['true_peak_dbtp']:+.1f} dBTP",
+                help="Master: keep <= -1.0 dBTP. Mix: -6 to -3 dBTP.")
+    m[2].metric("PLR", f"{a['plr_db']:.1f} dB", help="Peak-to-loudness ratio: higher = punchier")
+    m[3].metric("Loudness range", f"{a['loudness_range_lu']:.1f} LU")
+    m[4].metric("Stereo correlation", f"{a['stereo_correlation']:.2f}")
+    m[5].metric("Width (side/mid)", f"{a['side_to_mid_db']:.1f} dB")
+
+
+def measurements_table(tracks: list[tuple[str, dict]]):
+    keys = [k for k in compact(tracks[0][1]) if k not in ("band_levels", "name")]
+    rows = []
     for k in keys:
         row = {"Measurement": k.replace("_", " ")}
-        for label, a in (("Mix", mix), ("Master", master), ("Reference", ref)):
-            if a:
-                row[label] = a[k]
-        table.append(row)
-    st.dataframe(table, use_container_width=True, hide_index=True)
+        for label, a in tracks:
+            row[label] = a[k]
+        rows.append(row)
+    st.dataframe(rows, use_container_width=True, hide_index=True)
     st.markdown("**Band levels (dB vs 40 Hz-16 kHz mean)**")
     brows = []
     for b in [x[2] for x in analysis.BANDS]:
         row = {"Band": b, "Genre target": prof["bands"][b]}
-        for label, a in (("Mix", mix), ("Master", master), ("Reference", ref)):
-            if a:
-                row[label] = a["band_levels"].get(b)
+        for label, a in tracks:
+            row[label] = a["band_levels"].get(b)
         brows.append(row)
     st.dataframe(brows, use_container_width=True, hide_index=True)
+
+
+def report_header() -> list:
+    return [f"# Mix Coach report - {dt.date.today():%d %b %Y}", f"Mode: {mode_label}",
+            f"Genre profile: {profile}", ""]
+
+
+# ================================================================ single / both
+if mode in ("mix", "master", "both"):
+    mix, master = results.get("mix"), results.get("master")
+    findings = advisor.rule_based_findings(compact(mix), compact(master), compact(ref), profile)
+    main_kind = "master" if master else "mix"
+    main = master or mix
+    sc = (scoring.score_master(main, profile, ref) if main_kind == "master"
+          else scoring.score_mix(main, profile, ref))
+
+    st.subheader(f"Your {main_kind}: {main['name']}")
+    headline(main, main_kind)
+    render_score(sc)
+
+    tab_fb, tab_charts, tab_numbers = st.tabs(["Feedback & settings", "Charts", "All measurements"])
+    with tab_fb:
+        if use_ai:
+            if "ai_text" not in st.session_state:
+                with st.spinner("Your AI engineer is writing the plan..."):
+                    try:
+                        st.session_state["ai_text"] = advisor.ai_advice(
+                            compact(mix), compact(master), compact(ref), findings, profile,
+                            plugins, chain, notes)
+                    except Exception as e:
+                        st.session_state["ai_text"] = f"_AI write-up unavailable: {e}_"
+            st.markdown("## AI engineer's plan")
+            st.markdown(st.session_state["ai_text"])
+            st.divider()
+        if sc["pros"]:
+            st.success("**What's working**\n" + "\n".join(f"- {p}" for p in sc["pros"]))
+        st.markdown(f"## {main_kind.capitalize()} feedback")
+        render_findings(findings)
+        if master:
+            st.markdown("### What streaming services will do")
+            st.table([{"Service": s, "Reference level": f"{v:.0f} LUFS",
+                       "Turns your master down by": f"{max(0.0, master['integrated_lufs'] - v):.1f} dB"}
+                      for s, v in STREAMING.items()])
+        st.caption("Settings are measured starting points. Fine-tune by ear and always compare "
+                   "level-matched (bypass with equal loudness).")
+        report = report_header()
+        for key, a in (("Mix", mix), ("Master", master), ("Reference", ref)):
+            if a:
+                report.append(f"**{key} - {a['name']}**: {a['integrated_lufs']:.1f} LUFS, "
+                              f"{a['true_peak_dbtp']:+.1f} dBTP, PLR {a['plr_db']:.1f} dB, "
+                              f"LRA {a['loudness_range_lu']:.1f} LU, width {a['side_to_mid_db']:.1f} dB")
+        report += ["", f"**Score: {sc['total']}/100 ({scoring.grade(sc['total'])})**", ""]
+        if st.session_state.get("ai_text"):
+            report += ["## AI engineer's plan", st.session_state["ai_text"], ""]
+        report += ["## Measured findings", advisor.findings_markdown(findings, plugins)]
+        st.download_button("Download report (Markdown)", "\n".join(report),
+                           file_name="mix_coach_report.md", mime="text/markdown")
+
+    with tab_charts:
+        tracks = {k: v for k, v in (("mix", mix), ("master", master), ("reference", ref)) if v}
+        target = ref["band_levels"] if ref else prof["bands"]
+        st.pyplot(charts.tonal_balance({k: v for k, v in tracks.items() if k != "reference"},
+                                       target, f"Reference: {ref['name']}" if ref else f"{profile} target"))
+        st.pyplot(charts.spectrum(tracks))
+        st.pyplot(charts.loudness_over_time(tracks, prof["master_lufs"] if master else None))
+
+    with tab_numbers:
+        measurements_table([(lbl, a) for lbl, a in (("Mix", mix), ("Master", master),
+                                                    ("Reference", ref)) if a])
+
+# ================================================================ compare
+else:
+    kind = "mix" if mode == "cmp_mix" else "master"
+    vers = results["versions"]
+    score_fn = scoring.score_mix if kind == "mix" else scoring.score_master
+    scored = sorted(((score_fn(v, profile, ref), v) for v in vers),
+                    key=lambda t: t[0]["total"], reverse=True)
+    best_sc, best = scored[0]
+    runner = scored[1][0]["total"]
+
+    st.subheader(f"Comparison of {len(vers)} {kind}es" if kind == "mix"
+                 else f"Comparison of {len(vers)} masters")
+    if best_sc["total"] - runner <= 2:
+        st.info(f"🏆 **{best['name']}** scores highest ({best_sc['total']}/100), but it's very close "
+                f"to the next version ({runner}/100). Let your ears decide.")
+    else:
+        st.success(f"🏆 **{best['name']}** is the strongest {kind} ({best_sc['total']}/100, "
+                   f"{scoring.grade(best_sc['total'])}).")
+    if kind == "mix":
+        st.caption("Mixes are not rewarded for being louder: headroom, dynamics, tonal balance and "
+                   "stereo image decide the score.")
+    else:
+        st.caption("Louder is not automatically better: masters are scored on loudness in the "
+                   "genre range, safe peaks, punch (PLR), tonal balance and stereo image.")
+
+    # --- the main comparison table
+    rows = []
+    for rank, (sc, v) in enumerate(scored, 1):
+        rows.append({
+            "Rank": rank,
+            "Version": v["name"],
+            "Score": sc["total"],
+            "Grade": scoring.grade(sc["total"]),
+            "LUFS": round(float(v["integrated_lufs"]), 1),
+            "True peak (dBTP)": round(float(v["true_peak_dbtp"]), 1),
+            "PLR (dB)": round(float(v["plr_db"]), 1),
+            "LRA (LU)": round(float(v["loudness_range_lu"]), 1),
+            "Width (dB)": round(float(v["side_to_mid_db"]), 1),
+            "Pros": " • ".join(sc["pros"]) or "-",
+            "Cons": " • ".join(sc["cons"]) or "-",
+        })
+    st.dataframe(rows, use_container_width=True, hide_index=True,
+                 column_config={
+                     "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100,
+                                                              format="%d"),
+                     "Pros": st.column_config.TextColumn("Pros", width="large"),
+                     "Cons": st.column_config.TextColumn("Cons", width="large"),
+                 })
+
+    # --- category winners
+    st.markdown("### Category scores")
+    cats = list(best_sc["categories"])
+    crow = []
+    for sc, v in scored:
+        r = {"Version": v["name"]}
+        r.update({c: sc["categories"][c] for c in cats})
+        r["Total"] = sc["total"]
+        crow.append(r)
+    st.dataframe(crow, use_container_width=True, hide_index=True)
+    winners = []
+    for c in cats:
+        top = max(s["categories"][c] for s, _ in scored)
+        names = [v["name"] for s, v in scored if s["categories"][c] == top]
+        if len(names) < len(scored):
+            winners.append(f"- **{c}:** {', '.join(names)}")
+    if winners:
+        st.markdown("**Best in each category**\n" + "\n".join(winners))
+
+    tab_ai, tab_detail, tab_charts, tab_numbers = st.tabs(
+        ["Verdict", "Feedback per version", "Charts", "All measurements"])
+
+    with tab_ai:
+        if use_ai:
+            if "ai_cmp" not in st.session_state:
+                with st.spinner("Your AI engineer is comparing the versions..."):
+                    try:
+                        st.session_state["ai_cmp"] = advisor.ai_compare(
+                            kind, [{"name": v["name"], "score": sc, "measurements": compact(v)}
+                                   for sc, v in scored], compact(ref), profile, plugins, notes)
+                    except Exception as e:
+                        st.session_state["ai_cmp"] = f"_AI comparison unavailable: {e}_"
+            st.markdown(st.session_state["ai_cmp"])
+        else:
+            for rank, (sc, v) in enumerate(scored, 1):
+                st.markdown(f"**{rank}. {v['name']} - {sc['total']}/100 ({scoring.grade(sc['total'])})**")
+                if sc["pros"]:
+                    st.markdown("👍 " + "  \n👍 ".join(sc["pros"]))
+                if sc["cons"]:
+                    st.markdown("👎 " + "  \n👎 ".join(sc["cons"]))
+            st.caption("Turn on the AI engineer write-up in the sidebar for a written verdict and "
+                       "a plan to combine the best of each version.")
+
+    with tab_detail:
+        for sc, v in scored:
+            with st.expander(f"{v['name']}  ·  {sc['total']}/100"):
+                fs = advisor.rule_based_findings(compact(v) if kind == "mix" else None,
+                                                 compact(v) if kind == "master" else None,
+                                                 compact(ref), profile)
+                render_findings([f for f in fs if f["severity"] != "ok"] or fs)
+
+    with tab_charts:
+        tracks = {f"v{i}": v for i, (_, v) in enumerate(scored)}
+        target = ref["band_levels"] if ref else prof["bands"]
+        st.pyplot(charts.tonal_balance(tracks, target,
+                                       f"Reference: {ref['name']}" if ref else f"{profile} target"))
+        if ref:
+            tracks["reference"] = ref
+        st.pyplot(charts.spectrum(tracks))
+        st.pyplot(charts.loudness_over_time(tracks, prof["master_lufs"] if kind == "master" else None))
+
+    with tab_numbers:
+        measurements_table([(v["name"], v) for _, v in scored] + ([("Reference", ref)] if ref else []))
+
+    # --- download
+    rep = report_header() + ["| Rank | Version | Score | LUFS | TP | PLR | Pros | Cons |",
+                             "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        rep.append(f"| {r['Rank']} | {r['Version']} | {r['Score']} | {r['LUFS']:.1f} | "
+                   f"{r['True peak (dBTP)']:+.1f} | {r['PLR (dB)']:.1f} | {r['Pros']} | {r['Cons']} |")
+    if st.session_state.get("ai_cmp"):
+        rep += ["", "## Verdict", st.session_state["ai_cmp"]]
+    st.download_button("Download comparison (Markdown)", "\n".join(rep),
+                       file_name="mix_coach_comparison.md", mime="text/markdown")

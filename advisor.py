@@ -409,3 +409,29 @@ def findings_markdown(findings: list, plugins: list) -> str:
             lines += [f"- iZotope: {s}" for s in f["izotope"]]
         lines.append("")
     return "\n".join(lines)
+
+
+COMPARE_PROMPT = """You are a senior mixing and mastering engineer. The artist uploaded several
+versions of the same song ({kind}s) and wants to know which is best and why. You receive, per
+version: objective measurements, a 0-100 score with category sub-scores, and pros/cons.
+Write concise Markdown:
+1. "Winner" - which version and why, in 2-3 sentences (scores are a guide; explain trade-offs).
+2. "Version by version" - one short paragraph each: what it does better/worse than the others.
+3. "Best of all worlds" - how to combine the strengths into one final version, with exact
+   starting settings for FabFilter (Pro-Q 4, Pro-C 2, Pro-L 2, Pro-MB, Pro-DS, Saturn 2) and/or
+   iZotope Ozone 11 as the user prefers: {plugins}.
+Never invent measurements. Remind them to compare by ear at matched loudness."""
+
+
+def ai_compare(kind, versions, reference, profile_name, plugins, notes) -> str:
+    client, model = _client()
+    if client is None:
+        raise RuntimeError(model)
+    payload = {"genre_profile": profile_name, "genre_notes": PROFILES[profile_name]["notes"],
+               "artist_notes": notes or "", "reference": reference, "versions": versions}
+    resp = client.chat.completions.create(
+        model=model, temperature=0.3,
+        messages=[{"role": "system",
+                   "content": COMPARE_PROMPT.format(kind=kind, plugins=", ".join(plugins) or "either")},
+                  {"role": "user", "content": json.dumps(payload, default=str)}])
+    return resp.choices[0].message.content

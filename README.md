@@ -23,6 +23,13 @@ Every mode also has a **📱 Phone & headphones** tab: a readiness score and sep
 phones with earbuds such as AirPods (harshness, bass audibility, width, vocal clarity in noise,
 Bluetooth-safe peaks), plus a listening checklist.
 
+### YouTube / streaming references
+After analysing with a reference, choose whether it is an **original master file** (WAV/FLAC) or a
+**normalised streaming rip** (~-14 LUFS). The app auto-detects compressed files around -14 LUFS.
+For normalised rips, loudness is not compared (punch/PLR, tone and width still are), and the plan
+estimates the original master loudness from the reference's PLR. Compare masters also shows how
+every version will sound once Spotify/YouTube normalise it.
+
 If a "master" measures quiet and very dynamic, the app warns that the limiter was probably not
 included in the export (common in Cubase when the limiter sits on the Control Room).
 

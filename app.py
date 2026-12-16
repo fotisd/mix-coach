@@ -174,6 +174,21 @@ if not results:
     st.stop()
 
 ref = results.get("reference")
+ref_norm = False
+if ref:
+    auto = matching.looks_normalised(ref)
+    choice = st.radio(
+        f"What kind of reference is '{ref['name']}'?",
+        ["Original master file (WAV/FLAC, bought or from the artist)",
+         "Normalised streaming rip (YouTube/Spotify recording, ~-14 LUFS)"],
+        index=1 if auto else 0, horizontal=True, key="ref_kind",
+        help="Streaming services turn loud songs down to about -14 LUFS. A rip of that playback "
+             "doesn't show the real master loudness, so loudness is not compared - punch (PLR), "
+             "tone and width still are.")
+    ref_norm = choice.startswith("Normalised")
+    if auto:
+        st.caption(f"Detected: the reference is a compressed file at {ref['integrated_lufs']:.1f} LUFS, "
+                   f"so it looks like a normalised streaming rip. Change it above if that's wrong.")
 
 
 # ---------------------------------------------------------------- shared renderers
@@ -306,7 +321,7 @@ if mode in ("mix", "master", "both"):
                    "file twice, or export the master without the mastering chain?")
     headline(main, main_kind)
     render_score(sc)
-    mt = matching.match_score(main, ref, main_kind) if ref else None
+    mt = matching.match_score(main, ref, main_kind, ref_norm) if ref else None
     if mt:
         c = st.columns([1, 3])
         c[0].metric(f"Match to '{ref['name']}'", f"{mt['total']}/100", matching.match_label(mt["total"]),
@@ -452,7 +467,7 @@ else:
     # --- match to reference
     matches = {}
     if ref:
-        matches = {v["name"]: matching.match_score(v, ref, kind) for _, v in scored}
+        matches = {v["name"]: matching.match_score(v, ref, kind, ref_norm) for _, v in scored}
         closest = max(matches, key=lambda n: matches[n]["total"])
         st.markdown(f"### 🎯 How close each version is to '{ref['name']}'")
         st.success(f"**{closest}** is the closest to the reference ({matches[closest]['total']}/100, "
@@ -463,8 +478,9 @@ else:
             r = {"Version": v["name"], "Match": m["total"], "Verdict": matching.match_label(m["total"])}
             r.update(m["categories"])
             r["Biggest tonal differences"] = m["biggest"]
-            if kind == "master":
+            if kind == "master" and not ref_norm:
                 r["LUFS vs ref"] = m["d_lufs"]
+            if kind == "master":
                 r["PLR vs ref"] = m["d_plr"]
             r["Width vs ref (dB)"] = m["d_width"]
             mrows.append(r)
@@ -473,10 +489,29 @@ else:
                          "Match", min_value=0, max_value=100, format="%d"),
                          "Biggest tonal differences": st.column_config.TextColumn(width="large")})
         st.caption("Match score = how similar the version is to the reference (tonal shape, width, "
-                   "low-end focus" + (", loudness and punch" if kind == "master" else
+                   "low-end focus" + ((", and punch - loudness is skipped because the reference is a "
+                                      "normalised streaming rip" if ref_norm else ", loudness and punch")
+                                     if kind == "master" else
                                       "; loudness is ignored because a mix should be quieter than a "
                                       "finished reference") + "). It's separate from the quality score above.")
         ref_notice()
+
+    # --- how they'll sound once normalised on streaming
+    if kind == "master":
+        with st.expander("🎧 How these will sound on Spotify / YouTube (normalised to about -14 LUFS)",
+                         expanded=bool(ref_norm)):
+            srows = []
+            for _, v in scored + ([(None, ref)] if ref else []):
+                L = v["integrated_lufs"]
+                srows.append({"Track": v["name"] + (" (reference)" if v is ref else ""),
+                              "File loudness (LUFS)": round(float(L), 1),
+                              "Spotify/YouTube turn it down by (dB)": round(max(0.0, L + 14), 1),
+                              "Punch at playback - PLR (dB)": round(float(v["plr_db"]), 1)})
+            st.dataframe(srows, width="stretch", hide_index=True)
+            st.caption("Normalisation only turns loud tracks down (YouTube never turns quiet ones up), "
+                       "so on streaming everything plays at about the same level. What you then hear is "
+                       "punch (PLR - higher is punchier), tone and width. A louder master gains nothing "
+                       "there; it only loses punch. Quieter than -14 LUFS stays quieter on YouTube.")
 
     # --- category winners
     st.markdown("### Category scores")

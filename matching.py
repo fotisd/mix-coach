@@ -11,6 +11,28 @@ import nectar
 BAND_INFO = {name: (lo, hi, desc) for lo, hi, name, desc in BANDS}
 MIX_W = {"Tonal match": 60, "Width": 25, "Low-end focus": 15}
 MASTER_W = {"Tonal match": 40, "Loudness": 20, "Punch (PLR)": 15, "Width": 15, "Low-end focus": 10}
+# reference is a loudness-normalised streaming rip: its file level says nothing about the
+# original master, so loudness is not compared; punch (PLR) survives normalisation.
+MASTER_W_NORM = {"Tonal match": 45, "Punch (PLR)": 25, "Width": 18, "Low-end focus": 12}
+CODEC_PLR_ALLOWANCE = 0.5   # lossy decoding adds ~0.5 dB of true-peak overs to a rip
+
+LOSSY = (".mp3", ".m4a", ".aac", ".ogg", ".opus", ".webm")
+
+
+def is_lossy(ref: dict) -> bool:
+    return ref["name"].lower().endswith(LOSSY)
+
+
+def looks_normalised(ref: dict) -> bool:
+    """A lossy reference sitting around -14 LUFS is very likely a normalised streaming rip."""
+    return is_lossy(ref) and -15.5 <= ref["integrated_lufs"] <= -12.5
+
+
+def estimated_master_lufs(ref: dict, ceiling: float = -1.0) -> float:
+    """Original master loudness estimated from the rip's punch: normalisation is a pure gain
+    change, so PLR is preserved; a master peaking at about -1 dBTP sits at ceiling - PLR."""
+    plr = max(ref["plr_db"] - CODEC_PLR_ALLOWANCE, 4.0)
+    return round(ceiling - plr, 1)
 
 # where to fix each band in the MIX (too much, not enough)
 MIX_SOURCE = {
@@ -53,7 +75,7 @@ def _lin(diff: float, per_unit: float) -> float:
     return max(0.0, min(100.0, 100 - per_unit * abs(diff)))
 
 
-def match_score(v: dict, ref: dict, kind: str) -> dict:
+def match_score(v: dict, ref: dict, kind: str, ref_normalised: bool = False) -> dict:
     d = band_diffs(v, ref)
     rms = math.sqrt(sum(x * x for x in d.values()) / len(d)) if d else 0.0
     cats = {"Tonal match": _lin(rms, 12)}
@@ -62,9 +84,13 @@ def match_score(v: dict, ref: dict, kind: str) -> dict:
     # low end only penalised when the version is WIDER below 120 Hz than the reference
     dl = v["low_side_to_mid_db"] - max(ref["low_side_to_mid_db"], -30)
     cats["Low-end focus"] = _lin(max(0.0, dl), 3)
-    if kind == "master":
+    ref_plr = ref["plr_db"] - (CODEC_PLR_ALLOWANCE if is_lossy(ref) else 0.0)
+    if kind == "master" and ref_normalised:
+        cats["Punch (PLR)"] = _lin(v["plr_db"] - ref_plr, 12)
+        w = MASTER_W_NORM
+    elif kind == "master":
         cats["Loudness"] = _lin(v["integrated_lufs"] - ref["integrated_lufs"], 12)
-        cats["Punch (PLR)"] = _lin(v["plr_db"] - ref["plr_db"], 12)
+        cats["Punch (PLR)"] = _lin(v["plr_db"] - ref_plr, 12)
         w = MASTER_W
     else:
         w = MIX_W
@@ -75,7 +101,9 @@ def match_score(v: dict, ref: dict, kind: str) -> dict:
             "tonal_rms_db": round(rms, 2), "band_diffs": d,
             "biggest": ", ".join(big) if big else "tonal balance already very close",
             "d_lufs": round(float(v["integrated_lufs"] - ref["integrated_lufs"]), 1),
-            "d_plr": round(float(v["plr_db"] - ref["plr_db"]), 1),
+            "d_plr": round(float(v["plr_db"] - ref_plr), 1),
+            "ref_normalised": ref_normalised,
+            "ref_master_lufs_est": estimated_master_lufs(ref) if ref_normalised else None,
             "d_width": round(float(dw), 1)}
 
 
@@ -189,7 +217,22 @@ def match_plan(v: dict, ref: dict, kind: str, m: dict | None = None, profile: st
                           "fabfilter": ["Pro-L 2: reduce Gain, Style 'Dynamic', Release 60-120 ms; "
                                         "move some gain to Pro-C 2 'Bus' 2:1 (1-2 dB GR)"],
                           "izotope": ["Ozone Maximizer: raise Threshold, Transient Emphasis 20-30%"]})
-        if abs(dlufs) >= 0.5:
+        if m.get("ref_normalised"):
+            est = m["ref_master_lufs_est"]
+            gap = v["integrated_lufs"] - est
+            steps.append({"title": "Loudness: match the punch, not the file level",
+                          "why": f"The reference is a loudness-normalised rip ({ref['integrated_lufs']:.1f} LUFS "
+                                 f"as a file), so its level is not its real master level. Normalisation doesn't "
+                                 f"change punch: its PLR of {ref['plr_db'] - CODEC_PLR_ALLOWANCE:.1f} dB suggests the "
+                                 f"original master was roughly {est:.0f} LUFS (+/- 1-2 dB). Yours is "
+                                 f"{v['integrated_lufs']:.1f} LUFS ({gap:+.1f} dB vs that estimate). On Spotify/YouTube "
+                                 f"both play at about -14 LUFS, so what you'll hear is the PLR difference above.",
+                          "fabfilter": [f"Pro-L 2: aim for about {est:.0f} LUFS only if it keeps your PLR close to the "
+                                        "reference's; use Pro-L 2's loudness meter (Integrated) and compare with "
+                                        "the reference turned up/down to the same level"],
+                          "izotope": ["Ozone Maximizer: use Gain Match / Reference level-match so you compare at "
+                                      "equal loudness, then set the Threshold for the punch you want"]})
+        elif abs(dlufs) >= 0.5:
             verb = "raise" if dlufs < 0 else "lower"
             steps.append({"title": f"Match loudness ({verb} by {abs(dlufs):.1f} dB)",
                           "why": f"Your master is {v['integrated_lufs']:.1f} LUFS, the reference "

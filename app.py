@@ -11,6 +11,8 @@ import streamlit as st
 import advisor
 import analysis
 import charts
+import matching
+import headphones
 import scoring
 from targets import PROFILES, STREAMING
 
@@ -69,8 +71,11 @@ with st.sidebar:
     profile = st.selectbox("Genre profile", list(PROFILES), index=0)
     prof = PROFILES[profile]
     st.caption(prof["notes"])
-    plugins = st.multiselect("Show settings for", ["FabFilter", "iZotope"],
-                             default=["FabFilter", "iZotope"])
+    st.markdown("**Plugin settings:** FabFilter is always shown first.")
+    extra = st.multiselect("Also show", ["iZotope", "Nectar"], default=["iZotope", "Nectar"],
+                           format_func=lambda p: {"iZotope": "iZotope Ozone",
+                                                  "Nectar": "iZotope Nectar 5 (vocals)"}[p])
+    plugins = ["FabFilter"] + extra
     chain = st.text_area("Your current master chain (optional)",
                          placeholder="e.g. Pro-Q 4 -> Pro-C 2 -> Saturn 2 -> Pro-L 2")
     notes = st.text_area("What bothers you about the track? (optional)",
@@ -178,6 +183,8 @@ def render_findings(findings: list):
                 st.markdown("**FabFilter**\n" + "\n".join(f"- {s}" for s in f["fabfilter"]))
             if "iZotope" in plugins and f["izotope"]:
                 st.markdown("**iZotope Ozone**\n" + "\n".join(f"- {s}" for s in f["izotope"]))
+            if "Nectar" in plugins and f.get("nectar"):
+                st.markdown("**Nectar 5 (vocal)**\n" + "\n".join(f"- {s}" for s in f["nectar"]))
 
 
 def render_score(sc: dict):
@@ -227,6 +234,57 @@ def report_header() -> list:
             f"Genre profile: {profile}", ""]
 
 
+def ref_notice():
+    if ref and ref["name"].lower().endswith((".mp3", ".ogg", ".m4a", ".aac")):
+        st.caption(f"Note: the reference '{ref['name']}' is a compressed file. Its top end above "
+                   f"~16 kHz may be cut, so the Air band comparison is less reliable. Use a WAV/FLAC "
+                   f"reference when you can.")
+
+
+def render_plan(steps: list):
+    for i, s in enumerate(steps, 1):
+        st.markdown(f"**Step {i}: {s['title']}**")
+        st.markdown(s["why"])
+        if "FabFilter" in plugins and s["fabfilter"]:
+            st.markdown("FabFilter:\n" + "\n".join(f"- {x}" for x in s["fabfilter"]))
+        if "iZotope" in plugins and s["izotope"]:
+            st.markdown("iZotope Ozone:\n" + "\n".join(f"- {x}" for x in s["izotope"]))
+        if "Nectar" in plugins and s.get("nectar"):
+            st.markdown("Nectar 5 (vocal):\n" + "\n".join(f"- {x}" for x in s["nectar"]))
+
+
+def render_mobile(mob: dict):
+    st.metric("Phone + earbuds readiness", f"{mob['score']}/100",
+              headphones.readiness_label(mob["score"]), delta_color="off")
+    for t in mob["tips"]:
+        if t["severity"] == "ok":
+            st.markdown(f"🟢 **{t['title']}** - {t['why']}")
+            continue
+        with st.expander(f"{ICONS[t['severity']]} {t['title']}", expanded=t["severity"] in ("high", "medium")):
+            st.write(t["why"])
+            if "FabFilter" in plugins and t["fabfilter"]:
+                st.markdown("**FabFilter**\n" + "\n".join(f"- {s}" for s in t["fabfilter"]))
+            if "iZotope" in plugins and t["izotope"]:
+                st.markdown("**iZotope**\n" + "\n".join(f"- {s}" for s in t["izotope"]))
+            if "Nectar" in plugins and t.get("nectar"):
+                st.markdown("**Nectar 5 (vocal)**\n" + "\n".join(f"- {s}" for s in t["nectar"]))
+    st.markdown("**AirPods / phone listening checklist**\n" + "\n".join(f"- {c}" for c in mob["checks"]))
+
+
+def mobile_markdown(mob: dict) -> str:
+    out = [f"Readiness: {mob['score']}/100 ({headphones.readiness_label(mob['score'])})", ""]
+    for t in mob["tips"]:
+        out.append(f"- **{t['title']}** ({t['severity']}): {t['why']}")
+        if "FabFilter" in plugins:
+            out += [f"  - FabFilter: {s}" for s in t["fabfilter"]]
+        if "iZotope" in plugins:
+            out += [f"  - iZotope: {s}" for s in t["izotope"]]
+        if "Nectar" in plugins:
+            out += [f"  - Nectar: {s}" for s in t.get("nectar", [])]
+    out += ["", "Checklist:"] + [f"- {c}" for c in mob["checks"]]
+    return "\n".join(out)
+
+
 # ================================================================ single / both
 if mode in ("mix", "master", "both"):
     mix, master = results.get("mix"), results.get("master")
@@ -237,18 +295,44 @@ if mode in ("mix", "master", "both"):
           else scoring.score_mix(main, profile, ref))
 
     st.subheader(f"Your {main_kind}: {main['name']}")
+    if master and advisor.looks_unlimited(master):
+        st.warning("⚠️ " + advisor.unlimited_warning(master))
+    if mix and master and abs(master["integrated_lufs"] - mix["integrated_lufs"]) < 1.0 \
+            and abs(master["true_peak_dbtp"] - mix["true_peak_dbtp"]) < 0.5:
+        st.warning("⚠️ **Your mix and master measure almost the same.** Did you upload the same "
+                   "file twice, or export the master without the mastering chain?")
     headline(main, main_kind)
     render_score(sc)
+    mt = matching.match_score(main, ref, main_kind) if ref else None
+    if mt:
+        c = st.columns([1, 3])
+        c[0].metric(f"Match to '{ref['name']}'", f"{mt['total']}/100", matching.match_label(mt["total"]),
+                    delta_color="off")
+        c[1].markdown(f"**Biggest tonal differences:** {mt['biggest']}  \n"
+                      + " · ".join(f"{k}: {v}" for k, v in mt["categories"].items()))
+        ref_notice()
 
-    tab_fb, tab_charts, tab_numbers = st.tabs(["Feedback & settings", "Charts", "All measurements"])
+    mob = headphones.mobile_tips(main, main_kind, profile, ref)
+    tab_names = ["Feedback & settings"] + (["Match the reference"] if mt else []) + \
+        ["📱 Phone & headphones", "Charts", "All measurements"]
+    tabs = st.tabs(tab_names)
+    tab_fb, tab_charts, tab_numbers = tabs[0], tabs[-2], tabs[-1]
+    with tabs[-3]:
+        st.markdown(f"### Optimise this {main_kind} for phones with earbuds (e.g. AirPods)")
+        render_mobile(mob)
+    if mt:
+        with tabs[1]:
+            st.markdown(f"### Step by step: get closer to '{ref['name']}'")
+            render_plan(matching.match_plan(main, ref, main_kind, mt, profile))
     with tab_fb:
         if use_ai:
             if "ai_text" not in st.session_state:
                 with st.spinner("Your AI engineer is writing the plan..."):
                     try:
                         st.session_state["ai_text"] = advisor.ai_advice(
-                            compact(mix), compact(master), compact(ref), findings, profile,
-                            plugins, chain, notes)
+                            compact(mix), compact(master), compact(ref),
+                            findings + [{"stage": "phone/earbuds", **t} for t in mob["tips"]],
+                            profile, plugins, chain, notes)
                     except Exception as e:
                         st.session_state["ai_text"] = f"_AI write-up unavailable: {e}_"
             st.markdown("## AI engineer's plan")
@@ -272,6 +356,10 @@ if mode in ("mix", "master", "both"):
                               f"{a['true_peak_dbtp']:+.1f} dBTP, PLR {a['plr_db']:.1f} dB, "
                               f"LRA {a['loudness_range_lu']:.1f} LU, width {a['side_to_mid_db']:.1f} dB")
         report += ["", f"**Score: {sc['total']}/100 ({scoring.grade(sc['total'])})**", ""]
+        if mt:
+            report += [f"## Match to reference '{ref['name']}': {mt['total']}/100 ({matching.match_label(mt['total'])})",
+                       matching.plan_markdown(matching.match_plan(main, ref, main_kind, mt, profile), plugins), ""]
+        report += ["## Phone & headphones (AirPods)", mobile_markdown(mob), ""]
         if st.session_state.get("ai_text"):
             report += ["## AI engineer's plan", st.session_state["ai_text"], ""]
         report += ["## Measured findings", advisor.findings_markdown(findings, plugins)]
@@ -308,12 +396,26 @@ else:
     else:
         st.success(f"🏆 **{best['name']}** is the strongest {kind} ({best_sc['total']}/100, "
                    f"{scoring.grade(best_sc['total'])}).")
+    if kind == "master":
+        flagged = [v for v in vers if advisor.looks_unlimited(v)]
+        if flagged:
+            names = ", ".join(v["name"] for v in flagged)
+            st.warning(
+                f"⚠️ **{len(flagged)} of {len(vers)} files look like unlimited mixes, not masters:** "
+                f"{names}. They measure quieter than -13 LUFS with a PLR of 13 dB or more (a limited "
+                f"master is usually around 7-10 dB), so their loudness scores are not meaningful. "
+                f"Was your limiter included in the export? In Cubase, check that the limiter is on "
+                f"the **Stereo Out** (not the Control Room), the export source is the Stereo Out, "
+                f"and you read the **Integrated** value on the loudness meter. To verify, import the "
+                f"exported WAV into an empty project and measure it.")
     if kind == "mix":
         st.caption("Mixes are not rewarded for being louder: headroom, dynamics, tonal balance and "
                    "stereo image decide the score.")
     else:
         st.caption("Louder is not automatically better: masters are scored on loudness in the "
                    "genre range, safe peaks, punch (PLR), tonal balance and stereo image.")
+
+    mobs = {v["name"]: headphones.mobile_tips(v, kind, profile, ref) for _, v in scored}
 
     # --- the main comparison table
     rows = []
@@ -328,16 +430,50 @@ else:
             "PLR (dB)": round(float(v["plr_db"]), 1),
             "LRA (LU)": round(float(v["loudness_range_lu"]), 1),
             "Width (dB)": round(float(v["side_to_mid_db"]), 1),
+            "Phone/earbuds": mobs[v["name"]]["score"],
             "Pros": " • ".join(sc["pros"]) or "-",
-            "Cons": " • ".join(sc["cons"]) or "-",
+            "Cons": " • ".join((["⚠️ Looks unlimited - check export"]
+                                if kind == "master" and advisor.looks_unlimited(v) else [])
+                               + sc["cons"]) or "-",
         })
     st.dataframe(rows, use_container_width=True, hide_index=True,
                  column_config={
                      "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100,
                                                               format="%d"),
+                     "Phone/earbuds": st.column_config.NumberColumn(
+                         "Phone/earbuds", help="Readiness for phones with earbuds/AirPods (0-100)"),
                      "Pros": st.column_config.TextColumn("Pros", width="large"),
                      "Cons": st.column_config.TextColumn("Cons", width="large"),
                  })
+
+    # --- match to reference
+    matches = {}
+    if ref:
+        matches = {v["name"]: matching.match_score(v, ref, kind) for _, v in scored}
+        closest = max(matches, key=lambda n: matches[n]["total"])
+        st.markdown(f"### 🎯 How close each version is to '{ref['name']}'")
+        st.success(f"**{closest}** is the closest to the reference ({matches[closest]['total']}/100, "
+                   f"{matching.match_label(matches[closest]['total'])}).")
+        mrows = []
+        for _, v in sorted(scored, key=lambda t: matches[t[1]["name"]]["total"], reverse=True):
+            m = matches[v["name"]]
+            r = {"Version": v["name"], "Match": m["total"], "Verdict": matching.match_label(m["total"])}
+            r.update(m["categories"])
+            r["Biggest tonal differences"] = m["biggest"]
+            if kind == "master":
+                r["LUFS vs ref"] = m["d_lufs"]
+                r["PLR vs ref"] = m["d_plr"]
+            r["Width vs ref (dB)"] = m["d_width"]
+            mrows.append(r)
+        st.dataframe(mrows, use_container_width=True, hide_index=True,
+                     column_config={"Match": st.column_config.ProgressColumn(
+                         "Match", min_value=0, max_value=100, format="%d"),
+                         "Biggest tonal differences": st.column_config.TextColumn(width="large")})
+        st.caption("Match score = how similar the version is to the reference (tonal shape, width, "
+                   "low-end focus" + (", loudness and punch" if kind == "master" else
+                                      "; loudness is ignored because a mix should be quieter than a "
+                                      "finished reference") + "). It's separate from the quality score above.")
+        ref_notice()
 
     # --- category winners
     st.markdown("### Category scores")
@@ -358,8 +494,26 @@ else:
     if winners:
         st.markdown("**Best in each category**\n" + "\n".join(winners))
 
-    tab_ai, tab_detail, tab_charts, tab_numbers = st.tabs(
-        ["Verdict", "Feedback per version", "Charts", "All measurements"])
+    names = ["Verdict"] + (["Match the reference"] if ref else []) + \
+        ["Feedback per version", "📱 Phone & headphones", "Charts", "All measurements"]
+    tabs = st.tabs(names)
+    tab_ai, tab_detail, tab_charts, tab_numbers = tabs[0], tabs[-4], tabs[-2], tabs[-1]
+    with tabs[-3]:
+        best_mob = max(mobs, key=lambda n: mobs[n]["score"])
+        st.markdown(f"**{best_mob}** translates best to phones with earbuds "
+                    f"({mobs[best_mob]['score']}/100). Tips per version:")
+        for i, (_, v) in enumerate(sorted(scored, key=lambda t: mobs[t[1]["name"]]["score"], reverse=True)):
+            with st.expander(f"📱 {v['name']}  ·  {mobs[v['name']]['score']}/100", expanded=i == 0):
+                render_mobile(mobs[v["name"]])
+    if ref:
+        with tabs[1]:
+            st.markdown(f"Step-by-step plans to get each version closer to **{ref['name']}**, "
+                        f"closest version first.")
+            order = sorted(scored, key=lambda t: matches[t[1]["name"]]["total"], reverse=True)
+            for i, (_, v) in enumerate(order):
+                m = matches[v["name"]]
+                with st.expander(f"🎯 {v['name']}  ·  match {m['total']}/100", expanded=i == 0):
+                    render_plan(matching.match_plan(v, ref, kind, m, profile))
 
     with tab_ai:
         if use_ai:
@@ -367,7 +521,11 @@ else:
                 with st.spinner("Your AI engineer is comparing the versions..."):
                     try:
                         st.session_state["ai_cmp"] = advisor.ai_compare(
-                            kind, [{"name": v["name"], "score": sc, "measurements": compact(v)}
+                            kind, [{"name": v["name"], "score": sc, "measurements": compact(v),
+                              "match_to_reference": matches.get(v["name"]),
+                              "phone_earbuds": {"score": mobs[v["name"]]["score"],
+                                                "issues": [t["title"] for t in mobs[v["name"]]["tips"]
+                                                           if t["severity"] != "ok"]}}
                                    for sc, v in scored], compact(ref), profile, plugins, notes)
                     except Exception as e:
                         st.session_state["ai_cmp"] = f"_AI comparison unavailable: {e}_"
@@ -409,6 +567,15 @@ else:
     for r in rows:
         rep.append(f"| {r['Rank']} | {r['Version']} | {r['Score']} | {r['LUFS']:.1f} | "
                    f"{r['True peak (dBTP)']:+.1f} | {r['PLR (dB)']:.1f} | {r['Pros']} | {r['Cons']} |")
+    if ref:
+        rep += ["", f"## Match to reference '{ref['name']}'"]
+        for _, v in sorted(scored, key=lambda t: matches[t[1]["name"]]["total"], reverse=True):
+            m = matches[v["name"]]
+            rep += ["", f"### {v['name']}: {m['total']}/100 ({matching.match_label(m['total'])})",
+                    matching.plan_markdown(matching.match_plan(v, ref, kind, m, profile), plugins)]
+    rep += ["", "## Phone & headphones (AirPods)"]
+    for _, v in scored:
+        rep += ["", f"### {v['name']}", mobile_markdown(mobs[v["name"]])]
     if st.session_state.get("ai_cmp"):
         rep += ["", "## Verdict", st.session_state["ai_cmp"]]
     st.download_button("Download comparison (Markdown)", "\n".join(rep),

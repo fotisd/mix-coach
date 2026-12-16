@@ -14,6 +14,7 @@ import os
 
 from analysis import BANDS
 from targets import BAND_TOLERANCE, PROFILES, STREAMING
+import nectar
 
 BAND_INFO = {name: (lo, hi, desc) for lo, hi, name, desc in BANDS}
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "ok": 3}
@@ -23,9 +24,10 @@ def _f(x: float) -> str:
     return f"{x:,.0f} Hz" if x < 1000 else f"{x / 1000:.1f} kHz".replace(".0 kHz", " kHz")
 
 
-def _finding(stage, area, severity, title, detail, fabfilter=None, izotope=None):
+def _finding(stage, area, severity, title, detail, fabfilter=None, izotope=None, nectar_=None):
     return {"stage": stage, "area": area, "severity": severity, "title": title,
-            "detail": detail, "fabfilter": fabfilter or [], "izotope": izotope or []}
+            "detail": detail, "fabfilter": fabfilter or [], "izotope": izotope or [],
+            "nectar": nectar_ or []}
 
 
 # --------------------------------------------------------------------------
@@ -86,7 +88,7 @@ SOURCE_TIPS = {
 
 
 def _tonal_findings(a: dict, targets: dict, stage: str, ref_name: str | None,
-                    mix_tips: bool = False):
+                    mix_tips: bool = False, prof: dict | None = None):
     out = []
     bands = a["band_levels"]
     devs = {}
@@ -112,10 +114,12 @@ def _tonal_findings(a: dict, targets: dict, stage: str, ref_name: str | None,
         detail = (f"{name} ({_f(lo)}-{_f(hi)}: {desc}) is {abs(dev):.1f} dB "
                   f"{'above' if dev > 0 else 'below'} {against}.")
         if stage == "mix" or mix_tips:
-            tip = SOURCE_TIPS[name][0 if dev > 0 else 1]
+            tips = ((prof or {}).get("source_tips") or {}).get(name) or SOURCE_TIPS[name]
+            tip = tips[0 if dev > 0 else 1]
             detail += (" Fix at the source in the mix: " if stage == "master" else " ") + tip
         out.append(_finding(stage, "Tonal balance", sev, f"{word.capitalize()} {name.lower()}",
-                            detail, [ff], [iz]))
+                            detail, [ff] + nectar.ff_for_band(name, dev > 0, stage), [iz],
+                            nectar.for_band(name, dev > 0, stage)))
     return out
 
 
@@ -223,9 +227,8 @@ def _stereo_findings(a: dict, prof: dict, stage: str):
     if s2m < lo:
         out.append(_finding(
             stage, "Stereo", "medium", f"Narrow stereo image (side/mid {s2m:.1f} dB)",
-            "Indie rock relies on wide double-tracked guitars." + (
-                " Pan rhythm-guitar doubles hard L/R (two real takes, not copies) and keep "
-                "bass, kick, snare and lead vocal centre." if stage == "mix" else ""),
+            prof.get("width_tip", ("A wider image would suit the genre.", ""))[0] + (
+                " " + prof.get("width_tip", ("", ""))[1] if stage == "mix" else ""),
             ["Pro-Q 4: Side-mode High Shelf +1 to +1.5 dB at 4 kHz (adds width only where it is safe)."],
             ["Ozone Imager: Width +10 to +20 on the bands above 1 kHz, keep band 1 at 0 or mono."]))
     elif s2m > hi:
@@ -312,15 +315,23 @@ def rule_based_findings(mix: dict | None, master: dict | None, reference: dict |
     ref_name = reference["name"] if reference else None
     ref_targets = dict(reference["band_levels"]) if reference else prof["bands"]
     findings = []
+    if master and looks_unlimited(master):
+        findings.append(_finding(
+            "master", "Export check", "high", "This master looks unlimited - check your export",
+            unlimited_warning(master).replace("**", ""),
+            ["Put Pro-L 2 as the LAST insert on the Stereo Out (not the Control Room), "
+             "then re-export with the Stereo Out as the source."],
+            ["Put Ozone (Maximizer last) as the last insert on the Stereo Out (not the "
+             "Control Room), then re-export with the Stereo Out as the source."]))
     if master:
         findings += _master_findings(master, prof)
         findings += _tonal_findings(master, ref_targets, "master", ref_name,
-                                    mix_tips=mix is not None)
+                                    mix_tips=mix is not None, prof=prof)
         findings += _stereo_findings(master, prof, "master")
     if mix:
         findings += _mix_findings(mix, prof)
         if not master:  # with a master, tonal advice is given once (on the master + mix tips)
-            findings += _tonal_findings(mix, ref_targets, "mix", ref_name)
+            findings += _tonal_findings(mix, ref_targets, "mix", ref_name, prof=prof)
         if not master:
             findings += _stereo_findings(mix, prof, "mix")
     if mix and master:
@@ -332,8 +343,8 @@ def rule_based_findings(mix: dict | None, master: dict | None, reference: dict |
 # --------------------------------------------------------------------------
 # LLM write-up
 # --------------------------------------------------------------------------
-SYSTEM_PROMPT = """You are a senior mixing and mastering engineer coaching an indie/pop-rock
-artist. You receive objective measurements (BS.1770 loudness, true peak, PLR, 1/3-octave
+SYSTEM_PROMPT = """You are a senior mixing and mastering engineer coaching an artist working in
+the genre given in genre_profile. You receive objective measurements (BS.1770 loudness, true peak, PLR, 1/3-octave
 band balance relative to the 40 Hz-16 kHz mean, stereo metrics) for their MIX and/or MASTER,
 optionally a REFERENCE track, plus a list of rule-based findings.
 
@@ -342,12 +353,19 @@ Write practical feedback in Markdown:
 2. "Priority fixes" - numbered, most important first. For EACH fix give: what you measured
    (quote the number), why it matters musically, and EXACT starting settings for the plugins
    the user prefers: FabFilter (Pro-Q 4, Pro-C 2, Pro-L 2, Pro-MB, Pro-DS, Saturn 2) and/or
-   iZotope Ozone 11 (EQ, Dynamic EQ, Dynamics, Maximizer, Imager, Exciter). Settings must
+   iZotope Ozone 11 (EQ, Dynamic EQ, Dynamics, Maximizer, Imager, Exciter) and,
+   for anything involving the lead vocal, iZotope Nectar 5 (EQ, Compressor, De-esser,
+   Saturation, Auto-Level, Dimension, Reverb). FabFilter settings are MANDATORY for every fix (the user mostly uses
+   FabFilter); add the iZotope/Nectar equivalents after them. Settings must
    include type/style, frequency, gain, Q, threshold/range, ratio, attack, release, ceiling
    as relevant. Say whether to fix it in the MIX (which instrument) or on the MASTER.
 3. "Suggested mastering chain" - ordered plugin chain with settings, adapted to the user's
    current chain if they provided it.
-4. "Check by ear" - 3 short listening checks.
+4. "Phone + earbuds (AirPods)" - SEPARATE tips to optimise for mobile listening on earbuds:
+   harshness 2.5-10 kHz, bass audibility via 80-200 Hz harmonics, headphone-friendly width and
+   mono low end, vocal clarity at low volume in noisy places, and (for masters) -1 to -1.5 dBTP
+   for Bluetooth AAC and loudness normalisation on phones. Use the phone/earbuds findings.
+5. "Check by ear" - 3 short listening checks (include one on AirPods).
 Rules: never invent measurements; frame settings as starting points to fine-tune by ear;
 prefer small mastering moves (<= 3 dB EQ); be concise and specific; no generic theory."""
 
@@ -407,6 +425,8 @@ def findings_markdown(findings: list, plugins: list) -> str:
             lines += [f"- FabFilter: {s}" for s in f["fabfilter"]]
         if "iZotope" in plugins:
             lines += [f"- iZotope: {s}" for s in f["izotope"]]
+        if "Nectar" in plugins:
+            lines += [f"- Nectar: {s}" for s in f.get("nectar", [])]
         lines.append("")
     return "\n".join(lines)
 
@@ -417,9 +437,13 @@ version: objective measurements, a 0-100 score with category sub-scores, and pro
 Write concise Markdown:
 1. "Winner" - which version and why, in 2-3 sentences (scores are a guide; explain trade-offs).
 2. "Version by version" - one short paragraph each: what it does better/worse than the others.
+If "match_to_reference" data is present, add "Closest to the reference" - which version and
+   the 3-5 most important steps to get it closer, with exact settings.
 3. "Best of all worlds" - how to combine the strengths into one final version, with exact
-   starting settings for FabFilter (Pro-Q 4, Pro-C 2, Pro-L 2, Pro-MB, Pro-DS, Saturn 2) and/or
-   iZotope Ozone 11 as the user prefers: {plugins}.
+   starting settings - ALWAYS FabFilter first (Pro-Q 4, Pro-C 2, Pro-L 2, Pro-MB, Pro-DS, Saturn 2),
+   then the equivalents for the other plugins the user selected: {plugins}.
+4. "Phone + earbuds" - which version translates best to phones with earbuds (AirPods) and
+   the key mobile-specific fixes (use the phone_earbuds data).
 Never invent measurements. Remind them to compare by ear at matched loudness."""
 
 
@@ -435,3 +459,19 @@ def ai_compare(kind, versions, reference, profile_name, plugins, notes) -> str:
                    "content": COMPARE_PROMPT.format(kind=kind, plugins=", ".join(plugins) or "either")},
                   {"role": "user", "content": json.dumps(payload, default=str)}])
     return resp.choices[0].message.content
+
+
+def looks_unlimited(a: dict) -> bool:
+    """A 'master' that is quiet AND very dynamic is almost certainly an
+    unlimited mix (e.g. limiter on the Control Room or bypassed at export)."""
+    return a["integrated_lufs"] < -13.0 and a["plr_db"] >= 13.0
+
+
+def unlimited_warning(a: dict) -> str:
+    return (f"**{a['name']} looks like an unlimited mix, not a master.** It measures "
+            f"{a['integrated_lufs']:.1f} LUFS with a PLR of {a['plr_db']:.1f} dB (a limited master is "
+            f"usually around 7-10 dB). Was your limiter included in the export? Common causes in "
+            f"Cubase: the limiter sits on the Control Room channel (it is never exported), the export "
+            f"source is a group/stem instead of the Stereo Out, or the limiter was bypassed. Also "
+            f"check you are reading the *Integrated* value on the loudness meter, not Short-term or "
+            f"Momentary. To verify: import the exported WAV into an empty project and measure it.")

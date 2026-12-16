@@ -1,9 +1,9 @@
-# Mix Coach: phase 1
+# Mix Coach
 
 Mix Coach is a web app that measures your **mix** and **master** and gives you specific feedback.
-For each issue it suggests starting settings for **FabFilter** (Pro-Q 4, Pro-C 2, Pro-L 2, Pro-DS,
-Pro-MB, Saturn 2) and **iZotope Ozone 11** (EQ, Dynamic EQ, Dynamics, Maximizer, Imager).
-It has profiles for **modern indie rock**, **pop rock** and **funk**.
+For each issue it suggests starting settings for **FabFilter** (Pro-Q 4, Pro-C 2, Pro-L 2, Pro-DS, Pro-MB, Saturn 2),
+always shown first, plus optional **iZotope Ozone 11** and **iZotope Nectar 5** (vocals).
+It has genre profiles for **modern indie rock**, **pop rock**, **funk** and **Entechno**.
 
 ## Five ways to use it
 
@@ -15,7 +15,16 @@ It has profiles for **modern indie rock**, **pop rock** and **funk**.
 | **Compare mixes** | 2 to 6 mixes of one song | Ranked table with scores, measurements, pros and cons |
 | **Compare masters** | 2 to 6 masters of one song | Same, judged on mastering criteria |
 
-You can add a reference track in every mode.
+You can add a reference track in every mode. With a reference you also get:
+- a **match score** (0-100) showing how close each version is to the reference, and
+- a **step-by-step plan** to get closer (tonal balance, low end, width, punch, loudness).
+
+Every mode also has a **📱 Phone & headphones** tab: a readiness score and separate tips for
+phones with earbuds such as AirPods (harshness, bass audibility, width, vocal clarity in noise,
+Bluetooth-safe peaks), plus a listening checklist.
+
+If a "master" measures quiet and very dynamic, the app warns that the limiter was probably not
+included in the export (common in Cubase when the limiter sits on the Control Room).
 
 ### How the score works
 - **Mixes** are scored on headroom (20%), dynamics (20%), tonal balance (35%), stereo (20%) and
@@ -104,6 +113,9 @@ Each analysis sends about 2,000 tokens of numbers. The audio itself is never sen
 | `app.py` | The web app (upload, charts, feedback, report download) |
 | `analysis.py` | Measurement engine (loudness, true peak, spectrum, stereo) |
 | `advisor.py` | Rules for FabFilter and iZotope settings, plus the AI write-up |
+| `matching.py` | Match-to-reference score and step-by-step plan |
+| `headphones.py` | Phone + earbuds (AirPods) checks and tips |
+| `nectar.py` | Lead-vocal settings (FabFilter and Nectar 5) |
 | `scoring.py` | Scores (0-100), pros and cons used for comparisons |
 | `targets.py` | Genre profiles. Edit these to tune loudness and tonal targets |
 | `charts.py` | Charts for tonal balance, spectrum and loudness over time |
